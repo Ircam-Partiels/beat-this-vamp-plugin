@@ -1,0 +1,4 @@
+- Version 1.0.0: First release of the Beat This! plugin
+  - Beat and downbeat tracking with the Beat This! model (final0 checkpoint, F16)
+  - Beats labelled with their bar and their position in the bar (bar.beat), with the downbeat as extra output
+  - Analysis of the audio stream by chunks of about 30 seconds with exactly the same result as the analysis of the whole stream
