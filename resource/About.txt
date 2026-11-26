@@ -1,0 +1,8 @@
+The Beat This! plugin is an implementation of the Beat This! beat and downbeat tracking model developed by the Institute of Computational Perception of the Johannes Kepler University Linz as a Vamp plugin. It generates the beats labelled with their bar and their position in the bar (bar.beat), with the downbeat as extra output (1 for the downbeats, 0 for the other beats). The model does not use a post-processing with a dynamic Bayesian network, hence the tempo and the meter can vary freely.
+
+- Beat This! Vamp plug-in by Pierre Guillot at Ircam (https://www.ircam.fr/)
+- Beat This! model by Francesco Foscarin, Jan Schlüter and Gerhard Widmer, Institute of Computational Perception, JKU Linz (https://github.com/CPJKU/beat_this)
+- Implementation of Beat This! with ggml by CrispASR (https://github.com/CrispStrobe/CrispASR)
+- Vamp by the Centre for Digital Music, Queen Mary, University of London (www.vamp-plugins.org)
+
+The Beat This! Vamp plug-in is distributed under the MIT License. The Beat This! model, CrispASR and ggml are distributed under the MIT License. The third-party notices and licenses are in the Resources/licenses folder of the plugin bundle.
