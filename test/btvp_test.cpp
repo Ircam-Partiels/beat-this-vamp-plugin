@@ -11,6 +11,7 @@
 #include "btvp.h"
 #include <algorithm>
 #include <beat_this.h>
+#include <chrono>
 #include <cmath>
 #include <core/audio_resample.h>
 #include <iostream>
@@ -266,13 +267,13 @@ namespace
 
     // Tracks the beats of the whole signal as CrispASR (resampling with
     // core_audio::resample_polyphase then beat_this_track).
-    std::vector<Btvp::BeatTracker::Beat> trackWholeSignal(beat_this_context* context, std::vector<float> const& signal, int sampleRate)
+    std::vector<Btvp::Beat> trackWholeSignal(beat_this_context* context, std::vector<float> const& signal, int sampleRate)
     {
         auto const modelRate = beat_this_sample_rate(context);
         auto const audio = core_audio::resample_polyphase(signal.data(), static_cast<int>(signal.size()), sampleRate, modelRate);
         std::vector<beat_this_event> events(static_cast<size_t>(std::max(beat_this_n_frames(static_cast<int>(audio.size())), 1)));
         auto const numEvents = beat_this_track(context, audio.data(), static_cast<int>(audio.size()), events.data(), static_cast<int>(events.size()));
-        std::vector<Btvp::BeatTracker::Beat> beats;
+        std::vector<Btvp::Beat> beats;
         for(int index = 0; index < numEvents; ++index)
         {
             beats.push_back({static_cast<double>(events.at(static_cast<size_t>(index)).time_s), events.at(static_cast<size_t>(index)).is_downbeat != 0});
@@ -281,20 +282,25 @@ namespace
     }
 
     // Tracks the beats of the signal by blocks with the tracker.
-    std::vector<Btvp::BeatTracker::Beat> trackStream(beat_this_context* context, std::vector<float> const& signal, int sampleRate, size_t blockSize, size_t& numBeatsBeforeEnd)
+    std::vector<Btvp::Beat> trackStream(beat_this_context& context, std::vector<float> const& signal, int sampleRate, size_t blockSize, size_t& numBeatsBeforeEnd)
     {
-        Btvp::BeatTracker tracker(context, sampleRate);
-        std::vector<Btvp::BeatTracker::Beat> beats;
+        auto const tracker = Btvp::BeatTracker::create(context, sampleRate);
+        std::vector<Btvp::Beat> beats;
+        if(tracker == nullptr)
+        {
+            check(false, "the tracker is created");
+            return beats;
+        }
         for(size_t position = 0; position < signal.size(); position += blockSize)
         {
-            if(!tracker.process(signal.data() + position, std::min(blockSize, signal.size() - position), beats))
+            if(!tracker->process(signal.data() + position, std::min(blockSize, signal.size() - position), beats))
             {
                 check(false, "the tracker processes the stream");
                 return beats;
             }
         }
         numBeatsBeforeEnd = beats.size();
-        check(tracker.finish(beats), "the tracker processes the end of the stream");
+        check(tracker->finish(beats), "the tracker processes the end of the stream");
         return beats;
     }
 
@@ -343,7 +349,7 @@ namespace
         {
             auto const expected = trackWholeSignal(context.get(), testCase.signal, testCase.sampleRate);
             size_t numBeatsBeforeEnd = 0;
-            auto const result = trackStream(context.get(), testCase.signal, testCase.sampleRate, testCase.blockSize, numBeatsBeforeEnd);
+            auto const result = trackStream(*context, testCase.signal, testCase.sampleRate, testCase.blockSize, numBeatsBeforeEnd);
             std::cout << "Beats streaming (" << testCase.name << "): " << result.size() << " beats (" << numBeatsBeforeEnd << " before the end), " << expected.size() << " expected\n";
             auto identical = result.size() == expected.size();
             for(size_t index = 0; identical && index < result.size(); ++index)
@@ -366,9 +372,22 @@ namespace
 
 int main()
 {
-    testBeats();
-    testAnacrusis();
-    testBeatsStreaming();
+    // The outputs are not buffered so that the progress is reported even if
+    // the test is interrupted (timeout of CTest).
+    std::cout << std::unitbuf;
+    std::cerr << std::unitbuf;
+    auto const run = [](std::string const& name, void (*function)())
+    {
+        std::cout << name << "...\n";
+        auto const start = std::chrono::steady_clock::now();
+        function();
+        auto const duration = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        std::cout << name << ": " << duration << "s\n";
+    };
+    std::cout << "Threads: " << Btvp::getNumThreads() << "\n";
+    run("testBeats", testBeats);
+    run("testAnacrusis", testAnacrusis);
+    run("testBeatsStreaming", testBeatsStreaming);
     if(gFailures > 0)
     {
         std::cerr << gFailures << " test(s) failed\n";

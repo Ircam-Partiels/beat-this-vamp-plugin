@@ -2,7 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <limits>
+#include <memory>
 #include <set>
 #include <vector>
 
@@ -21,11 +21,10 @@ namespace Btvp
     class StreamResampler
     {
     public:
+        // The rates must be positive and at most 384 kHz, and the upsampling
+        // ratio at most 64 (as the resampling of CrispASR); otherwise they are
+        // clamped (asserted in debug).
         StreamResampler(int sourceRate, int targetRate);
-
-        // Returns false if the rates are not supported (as the resampling of
-        // CrispASR, the ratio is limited to 64 and the filter to 16M taps).
-        bool isValid() const;
 
         // Appends the output samples that only depend on the received samples.
         void process(float const* input, size_t numInput, std::vector<float>& output);
@@ -37,17 +36,22 @@ namespace Btvp
     private:
         void compute(bool final, std::vector<float>& output);
 
-        bool mValid{false};
-        bool mBypass{false};
-        int mUp{1};
-        int mDown{1};
+        int mUp{1};   // The upsampling factor (the ratio reduced by the GCD of the rates)
+        int mDown{1}; // The downsampling factor
         std::vector<float> mFilter;
         int mHalfLength{0};
-        int mSpan{0};
         std::vector<float> mInput;
         int64_t mInputOffset{0};
         int64_t mNumInput{0};
         int64_t mNumOutput{0};
+    };
+
+    // A beat tracked by Beat This! (the time is in seconds from the beginning
+    // of the stream).
+    struct Beat
+    {
+        double time{0.0};
+        bool downbeat{false};
     };
 
     // Tracks the beats and the downbeats of an audio stream with the Beat This!
@@ -70,17 +74,10 @@ namespace Btvp
     class BeatTracker
     {
     public:
-        struct Beat
-        {
-            double time;
-            bool downbeat;
-        };
-
-        // The context must remain valid during the lifetime of the tracker.
-        BeatTracker(beat_this_context* context, int sampleRate);
-
-        // Returns false if the sample rate is not supported.
-        bool isValid() const;
+        // Returns nullptr if the sample rate of the model is invalid. The
+        // context must remain valid during the lifetime of the tracker (and
+        // must not be used by another tracker at the same time).
+        static std::unique_ptr<BeatTracker> create(beat_this_context& context, int sampleRate);
 
         // Processes a block of samples (of any size) and appends the beats
         // that are final. Returns false if the analysis failed.
@@ -91,6 +88,8 @@ namespace Btvp
         bool finish(std::vector<Beat>& beats);
 
     private:
+        BeatTracker(beat_this_context& context, int sampleRate, int modelRate);
+
         // The peak picking and the merging of the runs of peaks of one logit
         // stream (beat or downbeat).
         struct PeakPicker
@@ -114,7 +113,7 @@ namespace Btvp
         void postProcess(bool final, int64_t numFrames, std::vector<Beat>& beats);
         void trim();
 
-        beat_this_context* mContext;
+        beat_this_context& mContext;
         StreamResampler mResampler;
 
         // The resampled audio, from the sample mSampleOffset
