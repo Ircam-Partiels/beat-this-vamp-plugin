@@ -81,7 +81,7 @@ namespace Btvp
 
         // The beats tracked since the beginning of the stream and the state of
         // their labelling
-        std::vector<BeatTracker::Beat> mBeats;
+        std::vector<Beat> mBeats;
         size_t mNumGenerated{0};
         std::optional<size_t> mFirstDownbeatIndex;
         std::optional<size_t> mSecondDownbeatIndex;

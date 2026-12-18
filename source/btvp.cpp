@@ -240,11 +240,10 @@ void Btvp::Plugin::reset()
     {
         // The model rejects the audio at another sample rate than its own
         // (22050 Hz), the tracker resamples the stream.
-        mTracker = std::make_unique<BeatTracker>(mContext.get(), getSampleRate());
-        if(!mTracker->isValid())
+        mTracker = BeatTracker::create(*mContext, getSampleRate());
+        if(mTracker == nullptr)
         {
-            std::cerr << "Unsupported sample rate : " << getSampleRate() << "\n";
-            mTracker.reset();
+            std::cerr << "Failed to allocate the beat tracker\n";
         }
     }
     mFailed = false;
@@ -263,11 +262,12 @@ Btvp::Plugin::FeatureSet Btvp::Plugin::process(float const* const* inputBuffers,
     {
         return fs;
     }
+    // The beats appended before a failure are final, they are generated
+    // anyway.
     if(!mTracker->process(inputBuffers[0], mBlockSize, mBeats))
     {
         std::cerr << "Failed to track the beats\n";
         mFailed = true;
-        return fs;
     }
     generate(false, fs);
     return fs;
@@ -280,11 +280,12 @@ Btvp::Plugin::FeatureSet Btvp::Plugin::getRemainingFeatures()
     {
         return fs;
     }
+    // The beats appended before a failure are final, they are generated
+    // anyway (the stream is complete, hence all of them).
     if(!mTracker->finish(mBeats))
     {
         std::cerr << "Failed to track the beats\n";
         mFailed = true;
-        return fs;
     }
     generate(true, fs);
     return fs;

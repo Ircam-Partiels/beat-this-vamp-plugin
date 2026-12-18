@@ -1,11 +1,14 @@
 #include "btvp_tracker.h"
 #include <algorithm>
 #include <beat_this.h>
+#include <cassert>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <numeric>
+#include <utility>
 
-// StreamResampler
+// StreamResampler (identical to the resampler of the MT3 Vamp Plugin)
 
 namespace
 {
@@ -17,6 +20,10 @@ namespace
     constexpr int gResampleMaxRatio = 64;
     constexpr int64_t gResampleMaxTaps = 16 * 1024 * 1024;
     constexpr int gResampleMaxRate = 384000;
+    // The input samples that are no longer needed are discarded by blocks to
+    // avoid moving the buffer at each call.
+    constexpr int64_t gResampleDiscardSize = 16384;
+    static_assert(2 * static_cast<int64_t>(gResampleZeros) * gResampleMaxRate + 1 <= gResampleMaxTaps, "the filter of the maximum rate exceeds the maximum number of taps");
     constexpr double gPi = 3.14159265358979323846;
 
     double besselI0(double x)
@@ -60,41 +67,33 @@ namespace
 
 Btvp::StreamResampler::StreamResampler(int sourceRate, int targetRate)
 {
-    if(sourceRate <= 0 || targetRate <= 0 || sourceRate > gResampleMaxRate || targetRate > gResampleMaxRate)
-    {
-        return;
-    }
-    if(sourceRate == targetRate)
-    {
-        mValid = true;
-        mBypass = true;
-        return;
-    }
+    // The rates are clamped to the supported range (the upsampling ratio is
+    // limited to 64), the filter then never exceeds the maximum number of
+    // taps.
+    assert(targetRate > 0 && targetRate <= gResampleMaxRate);
+    targetRate = std::clamp(targetRate, 1, gResampleMaxRate);
+    auto const minSourceRate = (targetRate + gResampleMaxRatio - 1) / gResampleMaxRatio;
+    assert(sourceRate >= minSourceRate && sourceRate <= gResampleMaxRate);
+    sourceRate = std::clamp(sourceRate, minSourceRate, gResampleMaxRate);
     auto const divisor = std::gcd(sourceRate, targetRate);
     mUp = targetRate / divisor;
     mDown = sourceRate / divisor;
-    if(static_cast<int64_t>(mUp) > static_cast<int64_t>(mDown) * gResampleMaxRatio || 2 * static_cast<int64_t>(gResampleZeros) * std::max(mUp, mDown) + 1 > gResampleMaxTaps)
+    if(mUp == mDown)
     {
+        // The rates are identical, the samples are copied.
         return;
     }
     mFilter = buildFilter(mUp, mDown);
     mHalfLength = (static_cast<int>(mFilter.size()) - 1) / 2;
-    mSpan = mHalfLength / mUp + 1;
-    mValid = true;
-}
-
-bool Btvp::StreamResampler::isValid() const
-{
-    return mValid;
 }
 
 void Btvp::StreamResampler::process(float const* input, size_t numInput, std::vector<float>& output)
 {
-    if(!mValid || numInput == 0)
+    if(numInput == 0)
     {
         return;
     }
-    if(mBypass)
+    if(mUp == mDown)
     {
         output.insert(output.end(), input, input + numInput);
         return;
@@ -106,7 +105,7 @@ void Btvp::StreamResampler::process(float const* input, size_t numInput, std::ve
 
 void Btvp::StreamResampler::finish(std::vector<float>& output)
 {
-    if(mValid && !mBypass)
+    if(mUp != mDown)
     {
         compute(true, output);
     }
@@ -117,30 +116,29 @@ void Btvp::StreamResampler::compute(bool final, std::vector<float>& output)
     // See core_audio::resample_polyphase: the output sample i is at the
     // position i * down of the upsampled stream, the input sample j at the
     // position j * up, and the tap of the input sample j for the output sample
-    // i is (i * down - j * up) + halfLength.
-    auto const numInput = mNumInput;
-    auto const numOutput = final ? (numInput * mUp + mDown - 1) / mDown : std::numeric_limits<int64_t>::max();
-    auto const totalLength = static_cast<int64_t>(mFilter.size());
+    // i is (i * down - j * up) + halfLength. The taps are in [0, 2 *
+    // halfLength], hence the output sample i depends on the input samples from
+    // (i * down - halfLength) / up (rounded up) to (i * down + halfLength) / up
+    // (rounded down). It is only computed once they are all received, unless
+    // the end of the signal is known (the samples beyond are zero).
     auto const up = static_cast<int64_t>(mUp);
     auto const down = static_cast<int64_t>(mDown);
+    auto const halfLength = static_cast<int64_t>(mHalfLength);
+    auto const firstInput = [&](int64_t outputIndex)
+    {
+        auto const offset = outputIndex * down - halfLength;
+        return offset > 0 ? (offset + up - 1) / up : static_cast<int64_t>(0);
+    };
+    auto const numInput = mNumInput;
+    auto const extent = numInput * up - (final ? 0 : halfLength);
+    auto const numOutput = extent > 0 ? (extent + down - 1) / down : 0;
     while(mNumOutput < numOutput)
     {
         auto const upPosition = mNumOutput * down;
-        auto const center = upPosition / up;
-        auto const value = upPosition % up + mHalfLength;
-        auto const last = center + value / up;
-        // The output sample is only computed once all its input samples are
-        // received (unless the end of the signal is known).
-        if(!final && last >= numInput)
-        {
-            break;
-        }
-        auto const minIndex = std::max(static_cast<int64_t>(0), center - mSpan);
-        auto const maxIndex = std::min(numInput - 1, center + mSpan);
-        auto const start = std::max(minIndex, center - (totalLength - 1 - value) / up);
-        auto const end = std::min(maxIndex, last);
+        auto const start = firstInput(mNumOutput);
+        auto const end = std::min(numInput - 1, (upPosition + halfLength) / up);
         auto sum = 0.0;
-        auto tap = (center - start) * up + value;
+        auto tap = upPosition + halfLength - start * up;
         for(auto index = start; index <= end; ++index, tap -= up)
         {
             sum += static_cast<double>(mInput[static_cast<size_t>(index - mInputOffset)]) * static_cast<double>(mFilter[static_cast<size_t>(tap)]);
@@ -148,14 +146,15 @@ void Btvp::StreamResampler::compute(bool final, std::vector<float>& output)
         output.push_back(static_cast<float>(sum * static_cast<double>(mUp)));
         ++mNumOutput;
     }
-    // The input samples before the window of the next output sample are
-    // discarded (by blocks to avoid moving the buffer at each call).
-    auto const firstNeeded = std::max(static_cast<int64_t>(0), (mNumOutput * down) / up - mSpan);
-    if(firstNeeded - mInputOffset > 16384)
+
+    // The next output samples only depend on the input samples from the first
+    // input sample of the next output sample, the previous ones are discarded.
+    auto const numUnneeded = firstInput(mNumOutput) - mInputOffset;
+    assert(numUnneeded <= static_cast<int64_t>(mInput.size()));
+    if(numUnneeded > gResampleDiscardSize)
     {
-        auto const count = std::min(firstNeeded - mInputOffset, static_cast<int64_t>(mInput.size()));
-        mInput.erase(mInput.begin(), mInput.begin() + static_cast<std::ptrdiff_t>(count));
-        mInputOffset += count;
+        mInput.erase(mInput.begin(), mInput.begin() + static_cast<std::ptrdiff_t>(numUnneeded));
+        mInputOffset += numUnneeded;
     }
 }
 
@@ -173,11 +172,6 @@ namespace
     constexpr double gFps = static_cast<double>(BEAT_THIS_FPS);
     constexpr int64_t gUnknown = std::numeric_limits<int64_t>::max();
     constexpr double gInfinity = std::numeric_limits<double>::infinity();
-
-    int getModelSampleRate(beat_this_context* context)
-    {
-        return context != nullptr ? beat_this_sample_rate(context) : 0;
-    }
 } // namespace
 
 void Btvp::BeatTracker::PeakPicker::add(int64_t peak)
@@ -219,15 +213,21 @@ double Btvp::BeatTracker::PeakPicker::getLowerBound() const
     return hasGroup ? mean : static_cast<double>(next);
 }
 
-Btvp::BeatTracker::BeatTracker(beat_this_context* context, int sampleRate)
-: mContext(context)
-, mResampler(sampleRate, getModelSampleRate(context))
+std::unique_ptr<Btvp::BeatTracker> Btvp::BeatTracker::create(beat_this_context& context, int sampleRate)
 {
+    auto const modelRate = beat_this_sample_rate(&context);
+    if(modelRate <= 0)
+    {
+        return nullptr;
+    }
+    // The constructor is private (std::make_unique cannot be used).
+    return std::unique_ptr<BeatTracker>(new BeatTracker(context, sampleRate, modelRate));
 }
 
-bool Btvp::BeatTracker::isValid() const
+Btvp::BeatTracker::BeatTracker(beat_this_context& context, int sampleRate, int modelRate)
+: mContext(context)
+, mResampler(sampleRate, modelRate)
 {
-    return mContext != nullptr && mResampler.isValid();
 }
 
 int64_t Btvp::BeatTracker::getNumInteriorFrames() const
@@ -271,7 +271,7 @@ bool Btvp::BeatTracker::computeFrames(int64_t end, bool final)
         return false;
     }
     mBuffer.resize(static_cast<size_t>(numSegmentFrames * gBins));
-    if(beat_this_logmel(mContext, mSamples.data() + (segmentStart - mSampleOffset), numSegmentSamples, mBuffer.data()) != numSegmentFrames)
+    if(beat_this_logmel(&mContext, mSamples.data() + (segmentStart - mSampleOffset), numSegmentSamples, mBuffer.data()) != numSegmentFrames)
     {
         std::cerr << "beat tracker: failed to compute the log-mel frames\n";
         return false;
@@ -303,7 +303,7 @@ bool Btvp::BeatTracker::runChunk(int64_t start, int64_t numFrames)
     std::copy_n(mFrames.cbegin() + static_cast<std::ptrdiff_t>((low - mFrameOffset) * gBins), length * gBins, mBuffer.begin() + static_cast<std::ptrdiff_t>(left * gBins));
     std::vector<float> beat(static_cast<size_t>(chunkLength));
     std::vector<float> downbeat(static_cast<size_t>(chunkLength));
-    if(beat_this_chunk_logits(mContext, mBuffer.data(), static_cast<int>(chunkLength), beat.data(), downbeat.data()) != static_cast<int>(chunkLength))
+    if(beat_this_chunk_logits(&mContext, mBuffer.data(), static_cast<int>(chunkLength), beat.data(), downbeat.data()) != static_cast<int>(chunkLength))
     {
         std::cerr << "beat tracker: failed to run the model\n";
         return false;
@@ -460,10 +460,6 @@ void Btvp::BeatTracker::trim()
 
 bool Btvp::BeatTracker::process(float const* samples, size_t numSamples, std::vector<Beat>& beats)
 {
-    if(!isValid())
-    {
-        return false;
-    }
     auto const previousSize = mSamples.size();
     mResampler.process(samples, numSamples, mSamples);
     mNumSamples += static_cast<int64_t>(mSamples.size() - previousSize);
@@ -486,10 +482,6 @@ bool Btvp::BeatTracker::process(float const* samples, size_t numSamples, std::ve
 
 bool Btvp::BeatTracker::finish(std::vector<Beat>& beats)
 {
-    if(!isValid())
-    {
-        return false;
-    }
     auto const previousSize = mSamples.size();
     mResampler.finish(mSamples);
     mNumSamples += static_cast<int64_t>(mSamples.size() - previousSize);
